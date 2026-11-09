@@ -9,6 +9,325 @@
 | **May 2, 2026** | v3.2.10 (lodash bump, alias escaping) |
 | **Jun 26, 2026** | **v3.3.0** (current stable) |
 
+## Critical Correction: Bun 1.4.4 Does Not Report Branch Coverage
+
+My earlier `check-branch-coverage.ts` script was **based on a false premise**. It assumed `bun test --coverage` produces `BRDA` records in `lcov.info`. It doesn't. Not in 1.4.4. Not in any released version.
+
+### The Hard Truth (Confirmed by Source)
+
+From the Bun Cobertura reporter PR (#40218, 2026):
+
+> "Branch metrics are emitted as zero and `<methods/>` is empty because **JSC reports neither branches nor function names** — the same limitation the lcov reporter has (it omits FN records)."
+
+From the LCOV output in Bun 1.4.4:
+
+```
+SF:src/data/tenant-dal.ts
+DA:1,1
+DA:2,1
+...
+FN:12,scoped
+FNDA:5,scoped
+...
+end_of_record
+```
+
+**No `BRDA:` lines. No `BRF:` or `BRH:` lines. Zero branch data.** The script I provided would parse zero branches per file and pass trivially. It's a no-op.
+
+### What's Coming: PR #46534
+
+A pending PR (by dylan-conway) adds full branch coverage to `bun test`:
+
+| What it adds | Status |
+|---|---|
+| `% Branch` column in the text table | Pending |
+| `BRDA`, `BRF`, `BRH` records in `lcov.info` | Pending |
+| `branches` key in `coverageThreshold` | Pending |
+| Branch-aware `Uncovered Line #s` | Pending |
+
+The PR description confirms the implementation: "Bun's parser/printer emits a coverage location map: output byte ranges for each statement and **each branch arm**, with arms grouped under a parent branch id and a branch kind (`if` / `cond` / `switch` / `binary-expr` / `default-arg`)."
+
+> **Timeline:** Not yet in a release. Likely Bun 1.5.x. No announced date. You **cannot** enforce branch coverage with `bun test` today.
+
+---
+
+## What You Can Actually Do (Nov 2026)
+
+### Option A: Accept the Limitation, Compensate with Structure
+
+This is the pragmatic path for a project that's starting now:
+
+| Layer | What it catches | How |
+|-------|----------------|-----|
+| `bunfig.toml` line threshold (90%) | Dead code, untested functions | Native, per-file |
+| `bunfig.toml` function threshold (90%) | Untested entry points | Native, per-file |
+| `//HIGH-RISK` + `CODEOWNERS` | Untested **security-critical** branches | Human review gate |
+| 1:1 test mirror | Forces you to write tests for every file | Structural |
+| The 7 isolation tests (from earlier) | Proves the specific branches that matter | Targeted |
+
+> The 100% branch coverage target on isolation paths is **achievable through test design** (you write tests that hit every `if`/`else`/`try`/`catch` in those 5 files), even though you can't **measure** it with a tool. The measurement gap is the problem, not the test design.
+
+### Option B: Mutation Testing as a Branch Coverage Proxy
+
+If you need a **measurable** signal that branches are tested, mutation testing is the 2026 standard workaround:
+
+```json
+{
+  "devDependencies": {
+    "@stryker-mutator/core": "^8.0.0",
+    "@stryker-mutator/bun-runner": "^8.0.0"
+  }
+}
+```
+
+```json
+// stryker.config.json
+{
+  "mutator": "typescript",
+  "testRunner": "bun",
+  "testRunnerNodeArgs": ["--bun"],
+  "mutate": [
+    "src/data/tenant-dal.ts",
+    "src/api/middleware/tenant-context.ts",
+    "src/api/middleware/auth.ts",
+    "src/api/middleware/error-handler.ts",
+    "src/api/middleware/rate-limit.ts"
+  ],
+  "thresholds": {
+    "high": 90,
+    "low": 70,
+    "break": 90
+  },
+  "reporters": ["clear-text", "html"],
+  "concurrency": 4,
+  "timeoutMS": 10000
+}
+```
+
+```json
+// package.json
+"mutate": "stryker run",
+"mutate:isolation": "stryker run --mutate 'src/data/tenant-dal.ts src/api/middleware/*.ts'"
+```
+
+**How it works:** Stryker introduces small mutations (flip `===` to `!==`, change `>` to `<`, delete a `return`, negate a condition). Your test suite runs against each mutant. If a test **kills** the mutant (fails), the branch is tested. If a mutant **survives** (tests still pass), you have an untested branch.
+
+| Metric | What it means |
+|--------|--------------|
+| **Mutation score 90%+** | Equivalent to ~90% branch coverage (empirically correlated) |
+| **Surviving mutant** | A specific branch your tests don't exercise |
+| **`break: 90`** | CI fails if score drops below 90% |
+
+> **The trade-off:** Mutation testing is **10-50x slower** than regular tests (it runs your suite once per mutant). For 5 isolation files with ~50 branches each, that's ~250 test runs. At ~2s per run, that's ~8 minutes. Acceptable for CI, painful locally. Run it in a separate CI job that's not on the critical path.
+
+### Option C: Run Tests Under Node.js with `c8` for Branch Data
+
+`c8` (the successor to `nyc`) uses V8's built-in coverage and **does** report branches:
+
+```bash
+# In CI (separate job from the Bun tests):
+node --experimental-vm-modules node_modules/.bin/c8 \
+  --reporter=lcov \
+  --reporter=text \
+  --branches=85 \
+  --check-coverage \
+  node_modules/.bin/jest  # or vitest
+```
+
+> **The problem:** Your tests are written for `bun:test` (using `bun` globals, `bun test` assertions). You'd need to either:
+> - Write a parallel test suite for Jest/Vitest (duplicative)
+> - Use `vitest` which supports the `bun:test` API partially
+> - Accept that this is a CI-only check (not runnable locally on Termux)
+
+This is the **most accurate** branch coverage measurement but the **most expensive** in maintenance. Not recommended for a lean project.
+
+### Option D: Wait for PR #46534 (Recommended)
+
+If you're starting the project now (Nov 2026), the PR will likely land in **Q1 2027** (Bun 1.5.x). The plan:
+
+| Phase | Timeline | Branch coverage enforcement |
+|-------|----------|---------------------------|
+| **Now → PR merge** | Nov 2026 – ~Q1 2027 | Structural (1:1 mirror + `//HIGH-RISK` + targeted isolation tests). No automated branch gate. |
+| **After PR merge** | ~Q1 2027+ | `coverageThreshold = { lines = 0.9, functions = 0.9, branches = 0.85 }` in `bunfig.toml`. Native, per-file, zero custom scripts. |
+
+**The `bunfig.toml` after PR #46534 merges:**
+
+```toml
+[test]
+coverage = true
+coverageReporter = ["text", "lcov"]
+coverageDir = "./coverage"
+coverageSkipTestFiles = true
+coverageThreshold = { lines = 0.9, functions = 0.9, branches = 0.85 }
+coveragePathIgnorePatterns = [
+  "dist/**",
+  "src/client/**",
+  "src/data/migrations/**",
+  "**/*.d.ts",
+]
+```
+
+> **Note:** The per-file enforcement means every single file must independently meet 85% branch coverage. Files with no branches (pure data models, type-only exports) read 100% automatically (0/0 branches = 100%).
+
+---
+
+## The Per-File Threshold Gotcha (Affects Your Current Config)
+
+This is a **critical bug** in my earlier `bunfig.toml`. From multiple 2026 sources (consistent):
+
+> "Bun's `coverageThreshold` is enforced **per file**, not on the suite aggregate."
+
+This means:
+
+| Configuration | What it actually does |
+|---|---|
+| `coverageThreshold = { lines = 0.9 }` | **Every single file** must have ≥ 90% line coverage. If `src/pkg/logger/index.ts` is at 85%, the run fails — even if the overall suite is 95%. |
+| `coverageThreshold = 0.9` | Same, but for both lines and functions. |
+| `coverageThreshold = { lines = 0.9, functions = 0.8 }` | Every file must independently meet both. |
+
+> **The practical impact:** A single small utility file with one untested edge case (e.g., a `try/catch` where the `catch` is never hit in tests) drops that file to 80% and **fails the entire CI run**.
+
+### The Fix (Current, Pre-PR #46534)
+
+**Don't use `bunfig.toml` for the line/function gate.** Use a custom aggregate script instead:
+
+```toml
+# bunfig.toml (coverage ON, but NO threshold — the script handles it)
+[test]
+coverage = true
+coverageReporter = ["text", "lcov"]
+coverageDir = "./coverage"
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = [
+  "dist/**",
+  "src/client/**",
+  "src/data/migrations/**",
+  "**/*.d.ts",
+]
+# NO coverageThreshold here
+```
+
+```typescript
+// scripts/check-coverage.ts
+// Enforces AGGREGATE (suite-level) thresholds, not per-file.
+// Run AFTER `bun test` (produces coverage/lcov.info)
+
+import { readFileSync, existsSync } from 'fs';
+
+const LCOV_FILE = 'coverage/lcov.info';
+const LINE_THRESHOLD = 0.90;
+const FUNCTION_THRESHOLD = 0.90;
+
+if (!existsSync(LCOV_FILE)) {
+  console.error('❌ No LCOV file. Run `bun test` first.');
+  process.exit(1);
+}
+
+// Parse LCOV for line + function data
+const content = readFileSync(LCOV_FILE, 'utf-8');
+let totalLines = 0, hitLines = 0, totalFuncs = 0, hitFuncs = 0;
+
+for (const line of content.split('\n')) {
+  if (line.startsWith('DA:')) {
+    totalLines++;
+    if (parseInt(line.split(',')[1], 10) > 0) hitLines++;
+  } else if (line.startsWith('FN:')) {
+    totalFuncs++;
+  } else if (line.startsWith('FNDA:')) {
+    if (parseInt(line.split(',')[0].slice(4), 10) > 0) hitFuncs++;
+  }
+}
+
+const linePct = totalLines > 0 ? (hitLines / totalLines) * 100 : 100;
+const funcPct = totalFuncs > 0 ? (hitFuncs / totalFuncs) * 100 : 100;
+
+console.log(`Lines:     ${hitLines}/${totalLines} (${linePct.toFixed(1)}%) — threshold ${(LINE_THRESHOLD * 100).toFixed(0)}%`);
+console.log(`Functions: ${hitFuncs}/${totalFuncs} (${funcPct.toFixed(1)}%) — threshold ${(FUNCTION_THRESHOLD * 100).toFixed(0)}%`);
+
+let failed = false;
+if (linePct < LINE_THRESHOLD * 100) {
+  console.error(`❌ Line coverage below threshold`);
+  failed = true;
+}
+if (funcPct < FUNCTION_THRESHOLD * 100) {
+  console.error(`❌ Function coverage below threshold`);
+  failed = true;
+}
+
+if (failed) process.exit(1);
+console.log('✓ Coverage thresholds met (aggregate).');
+```
+
+> **Why aggregate instead of per-file:** A new project will have files at varying coverage levels during development. A per-file gate means you can't merge a PR that adds a new file with 0% coverage (the file exists but has no tests yet). An aggregate gate lets you add files incrementally while keeping the overall suite above the floor.
+
+> **When to switch to per-file:** Once the project is mature and all files are at 90%+, switch to `bunfig.toml`'s native `coverageThreshold` to prevent regressions (a file that was at 95% can't drop to 85% without failing CI).
+
+---
+
+## The Corrected CI Pipeline (What Actually Works Today)
+
+```yaml
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+      - run: bun install --frozen-lockfile
+
+      # Type check
+      - name: Type check
+        run: bun check
+
+      # HIGH-RISK gate
+      - name: HIGH-RISK gate
+        run: |
+          CHANGED=$(git diff --name-only origin/main...HEAD)
+          RISKY=$(echo "$CHANGED" | xargs grep -l '//HIGH-RISK' 2>/dev/null)
+          if [ -n "$RISKY" ]; then
+            echo "::error::HIGH-RISK files modified: $RISKY"
+            exit 1
+          fi
+
+      # Tests + coverage (no threshold in bunfig — script handles it)
+      - name: Test
+        run: bun test --check
+        env:
+          DATABASE_URL: postgres://app_tenant:password@localhost:5432/xlean_test
+          REDIS_URL: redis://localhost:6379
+          JWT_SECRET: ci-test-secret-that-is-64-chars-long-0123456789abcdef
+          NODE_ENV: test
+
+      # Aggregate coverage gate (suite-level, not per-file)
+      - name: Coverage gate
+        run: bun scripts/check-coverage.ts
+
+      # Mutation testing (isolation paths only — slow, separate job)
+      - name: Mutation test (isolation)
+        if: github.event_name == 'push'  # Only on main, not every PR
+        run: bun mutate:isolation
+        timeout-minutes: 15
+```
+
+---
+
+## Summary: The Honest State of Branch Coverage in Bun (Nov 2026)
+
+| Question | Answer |
+|----------|--------|
+| Can `bun test` report branch coverage? | **No.** Not in any released version. |
+| Can `bunfig.toml` enforce a branch threshold? | **No.** The `branches` key doesn't exist yet. |
+| Will it be possible? | **Yes.** PR #46534 adds it. Likely Q1 2027. |
+| What's the best proxy today? | Mutation testing (Stryker) on isolation-critical files. |
+| What's the best structural defense? | 1:1 test mirror + `//HIGH-RISK` + targeted isolation tests + CODEOWNERS. |
+| Is the 100% branch target on isolation paths achievable? | **Yes, through test design** (write tests that hit every branch). You just can't **measure** it with a tool yet. |
+| What breaks my earlier `check-branch-coverage.ts`? | It parses `BRDA:` records that don't exist in Bun 1.4.4's LCOV output. It's a no-op. |
+
+> **The practical recommendation:** Drop the `check-branch-coverage.ts` script. Replace it with `check-coverage.ts` (aggregate line + function, which Bun *does* report). Add Stryker mutation testing as a weekly CI job on the 5 isolation files. When PR #46534 merges, replace Stryker with the native `coverageThreshold.branches` and delete the mutation config.
+
+
 **Current stats (Nov 2026):** 20.7M weekly downloads, 12 stable releases in the past year, 127 commits from 47 contributors, 578 open issues (down from 1,079). The team's stated roadmap: "much improved TypeScript support, better dialect-specific query generation, more consistency in the API."
 
 > **Verdict:** Knex is a safe choice for a new project in 2026. The "use Drizzle instead" advice from late 2025 is outdated. Stick with Knex as specified in the blueprint.
